@@ -156,7 +156,7 @@ def html_to_blocks(text):
 
 def ago(ts):
     s = max(0, int(time.time()) - int(ts or 0))
-    for unit, n in (("d", 86400), ("h", 3600), ("m", 60)):
+    for unit, n in (("y", 31536000), ("d", 86400), ("h", 3600), ("m", 60)):
         if s >= n:
             return f"{s // n}{unit} ago"
     return "just now"
@@ -174,45 +174,52 @@ def flatten(node, depth=0):
 
 
 def thread_lines(tree, width):
-    """Render a thread to [(text, style)] lines plus the line numbers where each
-    top-level comment starts. style: title, meta, op, text, code, dim."""
+    """Render a thread to lines of [(text, style)] segments, plus the line numbers
+    where each top-level comment starts.
+    Styles: title, author, op, age, bar, text, quote, code, dim."""
     lines, tops = [], []
-    lines.append((tree.get("title") or "", "title"))
+    lines.append([(tree.get("title") or "", "title")])
     meta = f"{tree.get('points') or 0} points by {tree.get('author')} · {ago(tree.get('created_at_i'))}"
     if tree.get("url"):
         meta += f" · {tree['url']}"
-    lines.append((meta, "dim"))
+    lines.append([(meta, "dim")])
     for para, code in html_to_blocks(tree.get("text")):
-        lines.append(("", "text"))
-        lines += [(l, "code" if code else "text") for l in
+        lines.append([])
+        lines += [[(l, "code" if code else "text")] for l in
                   (para.splitlines() if code else textwrap.wrap(para, max(20, width - 1)))]
     comments = flatten(tree)
-    lines.append(("", "text"))
-    lines.append((f"{len(comments)} comments", "dim"))
+    lines.append([])
+    lines.append([(f"{len(comments)} comments", "dim")])
     for depth, c in comments:
         ind = "  " * min(depth, 12)
-        lines.append(("", "text"))
+        lines.append([])
         if depth == 0:
             tops.append(len(lines))
         who = c.get("author") or "[deleted]"
-        style = "op" if who == tree.get("author") else "meta"
-        lines.append((f"{ind}{who} · {ago(c.get('created_at_i'))}", style))
-        avail = max(20, width - len(ind) - 1)
-        for para, code in html_to_blocks(c.get("text")) or [("[deleted]", False)]:
+        is_op = who == tree.get("author")
+        lines.append([(ind, "text"), (who, "op" if is_op else "author"),
+                      (" [OP]" if is_op else "", "op"), (f"  {ago(c.get('created_at_i'))}", "age")])
+        bar = [(ind, "text"), ("│ ", "bar")]
+        avail = max(20, width - len(ind) - 3)
+        blocks = html_to_blocks(c.get("text")) or [("[deleted]", False)]
+        for j, (para, code) in enumerate(blocks):
+            if j:
+                lines.append(list(bar))
             if code:
-                lines += [(ind + "    " + l, "code") for l in para.splitlines()]
+                lines += [bar + [("  " + l, "code")] for l in para.splitlines()]
             else:
-                lines += [(ind + l, "text") for l in textwrap.wrap(para, avail)]
-            lines.append(("", "text"))
-        lines.pop()
+                style = "quote" if para.startswith(">") else "text"
+                lines += [bar + [(l, style)] for l in textwrap.wrap(para, avail)]
     return lines, tops
 
 
 def print_thread(tree, color):
     width = min(shutil.get_terminal_size().columns, 100)
     lines, _ = thread_lines(tree, width)
-    sty = {"title": "\033[1m", "meta": "\033[36m", "op": "\033[33m", "code": "\033[32m", "dim": "\033[2m"}
-    out = "\n".join((sty.get(st, "") + t + "\033[0m") if color and st in sty else t for t, st in lines) + "\n"
+    sty = {"title": "1", "author": "1;36", "op": "1;33", "age": "2", "bar": "2",
+           "quote": "2;3", "code": "32", "dim": "2"}
+    out = "\n".join("".join(f"\033[{sty[st]}m{t}\033[0m" if color and st in sty and t else t
+                             for t, st in line) for line in lines) + "\n"
     if color and shutil.which("less"):
         p = subprocess.Popen(["less", "-R"], stdin=subprocess.PIPE)
         try:
@@ -234,8 +241,12 @@ def view_thread(stdscr, tree, styles):
         rows = h - 1
         top = max(0, min(top, len(lines) - rows))
         stdscr.erase()
-        for i, (text, st) in enumerate(lines[top:top + rows]):
-            stdscr.addnstr(i, 0, text, w - 1, styles.get(st, 0))
+        for i, line in enumerate(lines[top:top + rows]):
+            col = 0
+            for text, st in line:
+                if text and col < w - 1:
+                    stdscr.addnstr(i, col, text, w - 1 - col, styles.get(st, 0))
+                col += len(text)
         pct = 100 if len(lines) <= rows else 100 * top // (len(lines) - rows)
         help_ = f" ↑↓ scroll  ␣ page  n/p next/prev thread  o link  C browser  q back · {pct}% "
         stdscr.addnstr(h - 1, 0, help_.ljust(w), w - 1, curses.A_REVERSE)
@@ -302,8 +313,9 @@ def run_tui(stdscr, src, n, day_key, web=False):
         curses.init_pair(i, c, -1)
     curses.init_pair(4, curses.COLOR_GREEN, -1)
     YEL, CYAN, DIM, GREEN = (curses.color_pair(i) for i in (1, 2, 3, 4))
-    styles = {"title": curses.A_BOLD, "meta": CYAN | curses.A_BOLD, "op": YEL | curses.A_BOLD,
-              "code": GREEN, "dim": DIM}
+    italic = getattr(curses, "A_ITALIC", 0)
+    styles = {"title": curses.A_BOLD, "author": CYAN | curses.A_BOLD, "op": YEL | curses.A_BOLD,
+              "age": DIM, "bar": DIM, "quote": DIM | italic, "code": GREEN, "dim": DIM}
     threads = {}
 
     sel, scroll, msg = 0, 0, ""
